@@ -1,0 +1,6 @@
+.env
+config.json
+bosses.json
+config_backup.json
+bosses_backup.json
+__pycache__/
