@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 import shutil
 from pathlib import Path
+import asyncio
 
 # --- CONFIG ---
 load_dotenv()
@@ -91,7 +92,7 @@ def auto_backup():
         shutil.copy("config.json", config_backup)
         print(f"💾 Auto-backup created at {timestamp}")
 
-        # --- Keep only 10 most recent backups per file type ---
+        # Keep only 10 most recent backups
         for prefix in ["bosses_backup_", "config_backup_"]:
             backups = sorted(Path("backups").glob(f"{prefix}*.json"), key=os.path.getmtime, reverse=True)
             for old_file in backups[10:]:
@@ -302,7 +303,6 @@ async def importbosses(ctx):
     except Exception as e:
         await ctx.send(f"⚠️ Import failed: {e}")
 
-
 @bot.command()
 async def killed(ctx, boss: str, hm: str = None, date: str = None):
     boss = boss.upper()
@@ -389,7 +389,7 @@ async def nextspawn(ctx):
     await ctx.message.add_reaction("✅")
 
 
-# --- AUTO UPDATE ---
+# --- AUTO UPDATE LOOP ---
 @tasks.loop(seconds=15)
 async def update_spawn_message():
     global last_spawn_message, last_nextspawn_message
@@ -397,6 +397,8 @@ async def update_spawn_message():
 
     for boss, t in spawn_times.items():
         seconds_left = (t - now).total_seconds()
+
+        # Warn 5 minutes before spawn
         if 240 <= seconds_left <= 300:
             warned_for = BOSSES[boss].get("warned_for")
             if warned_for != t.strftime("%Y-%m-%d %H:%M:%S"):
@@ -404,33 +406,54 @@ async def update_spawn_message():
                     channel_id = cfg.get("warning_channel_id")
                     if not channel_id:
                         continue
+
                     channel = bot.get_channel(channel_id)
-                    if not channel:
-                        continue
+                    if channel is None:
+                        try:
+                            channel = await bot.fetch_channel(channel_id)
+                        except Exception as e:
+                            print(f"⚠️ Could not fetch warning channel {channel_id}: {e}")
+                            continue
+
                     mention_tag = ""
                     role_id = cfg.get("mention_role_id")
                     if role_id:
                         mention_tag = f"<@&{role_id}>"
-                    try:
-                        await channel.send(
-                            f"⚠️ **{boss.upper()}** will spawn in ~5 minutes! "
-                            f"({t.strftime('%Y-%m-%d %I:%M %p')}) {mention_tag}"
-                        )
-                    except discord.Forbidden:
-                        print(f"⚠️ Cannot send message in guild {guild_id}")
+
+                    message_content = (
+                        f"⚠️ **{boss.upper()}** will spawn in ~5 minutes! "
+                        f"({t.strftime('%Y-%m-%d %I:%M %p')}) {mention_tag}"
+                    )
+
+                    for attempt in range(3):
+                        try:
+                            await channel.send(message_content)
+                            print(f"✅ Sent warning for {boss} in guild {guild_id} ({channel.id})")
+                            break
+                        except discord.Forbidden:
+                            print(f"⚠️ Cannot send message in guild {guild_id} ({channel.id})")
+                            break
+                        except discord.HTTPException as e:
+                            print(f"⚠️ HTTP error while sending warning: {e} (attempt {attempt+1}/3)")
+                            await asyncio.sleep(5)
+                        except Exception as e:
+                            print(f"⚠️ Unexpected error while sending warning: {e}")
+                            break
+
                 BOSSES[boss]["warned_for"] = t.strftime("%Y-%m-%d %H:%M:%S")
                 save_bosses()
 
+    # Update live embeds safely
     if last_spawn_message:
         try:
             await last_spawn_message.edit(embed=create_embed())
-        except discord.NotFound:
-            pass
+        except (discord.NotFound, discord.HTTPException) as e:
+            print(f"⚠️ Failed to update spawn message: {e}")
     if last_nextspawn_message:
         try:
             await last_nextspawn_message.edit(embed=create_nextspawn_embed())
-        except discord.NotFound:
-            pass
+        except (discord.NotFound, discord.HTTPException) as e:
+            print(f"⚠️ Failed to update nextspawn message: {e}")
 
 
 @tasks.loop(hours=3)
@@ -438,18 +461,87 @@ async def auto_backup_task():
     auto_backup()
 
 
-# --- EVENTS ---
+# --- ONLINE/OFFLINE STATUS HANDLER ---
 @bot.event
 async def on_ready():
     print(f"✅ Logged in as {bot.user}")
     load_config()
     load_bosses()
     rebuild_spawn_times()
-    update_spawn_message.start()
-    auto_backup_task.start()
+
+    if not update_spawn_message.is_running():
+        update_spawn_message.start()
+    if not auto_backup_task.is_running():
+        auto_backup_task.start()
+
+    for guild_id, cfg in CONFIG.items():
+        channel_id = cfg.get("warning_channel_id")
+        if not channel_id:
+            continue
+
+        try:
+            channel = bot.get_channel(channel_id)
+            if channel is None:
+                channel = await bot.fetch_channel(channel_id)
+
+            status_message_id = cfg.get("status_message_id")
+            status_message = None
+            if status_message_id:
+                try:
+                    status_message = await channel.fetch_message(status_message_id)
+                except discord.NotFound:
+                    status_message = None
+
+            embed = discord.Embed(
+                title="🟢 Boss Tracker Online",
+                description="The bot is now online and actively monitoring boss spawns.",
+                color=0x2ecc71,
+                timestamp=datetime.now(UTC8)
+            )
+            embed.set_footer(text="Last updated")
+
+            if status_message:
+                await status_message.edit(embed=embed)
+                print(f"♻️ Updated existing status message in guild {guild_id}.")
+            else:
+                new_msg = await channel.send(embed=embed)
+                CONFIG[guild_id]["status_message_id"] = new_msg.id
+                save_config()
+                print(f"📢 Created new status message in guild {guild_id}.")
+
+        except Exception as e:
+            print(f"⚠️ Could not send or edit status message in guild {guild_id}: {e}")
+
+    print("🚀 All systems active. Monitoring boss spawns every 15 seconds.")
 
 
-# --- RUN ---
+@bot.event
+async def on_disconnect():
+    print("⚠️ Bot is disconnecting... updating status messages.")
+    for guild_id, cfg in CONFIG.items():
+        channel_id = cfg.get("warning_channel_id")
+        status_message_id = cfg.get("status_message_id")
+        if not channel_id or not status_message_id:
+            continue
+        try:
+            channel = bot.get_channel(channel_id)
+            if channel is None:
+                channel = await bot.fetch_channel(channel_id)
+            msg = await channel.fetch_message(status_message_id)
+            embed = discord.Embed(
+                title="🔴 Boss Tracker Offline",
+                description="The bot is currently offline or restarting. Spawn tracking is paused.",
+                color=0xe74c3c,
+                timestamp=datetime.now(UTC8)
+            )
+            embed.set_footer(text="Last updated")
+            await msg.edit(embed=embed)
+            print(f"🔌 Updated status message to OFFLINE in guild {guild_id}.")
+        except Exception as e:
+            print(f"⚠️ Could not update offline status in guild {guild_id}: {e}")
+
+
+# --- RUN BOT ---
 if not TOKEN:
     raise RuntimeError("❌ DISCORD_TOKEN environment variable not set!")
 
